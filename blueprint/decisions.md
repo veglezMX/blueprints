@@ -307,9 +307,19 @@ Only after the pair routing core is validated and its limits are understood from
 
 1. **Embedding reuse between cache and intent.** Can we extract the embedding from semantic-router and pass it to the cache store? Saves one encoder call per request. Tracked in [ADR-001](#adr-001-white-box-integration-with-upstream-routing-libraries).
 
+   **Research finding (2026-04):** *Resolved for the cache ↔ intent path.* `semantic-router` already exposes a public vector-in API: `BaseRouter.__call__(text=None, vector=None, ...)` and `acall(...)` short-circuit `_encode()` when `vector` is supplied (`semantic_router/routers/base.py:571,792,598` at tag `v0.1.12`, present and identical since `v0.1.5`). The lowest-level vector-only call is `index.query(vector=...)` in `semantic_router/index/base.py:234`, implemented by every concrete index (Local, Pinecone, Qdrant, Postgres, HybridLocal). The `encoder` is also injectable via `SemanticRouter(encoder=...)`, so the same `DenseEncoder` instance can back the cache, the index build, and the routing call. **Caveat:** dynamic routes with `function_schemas` still require `text` to be passed alongside `vector` (`base.py:658`), but the encoder is bypassed in either case. No vendoring or upstream patch is needed for the intent stage.
+
 2. **Multi-turn intent classification.** Classify last message only, or include prior context? Recommend: last user message + short summary of prior turns.
 
+   **Research finding (2026-04):** The current recommendation is consistent with the broader RAG/routing literature; semantic-router itself publishes no first-party multi-turn guidance. Concrete refinements drawn from LangChain's `ConversationalRetrievalChain` (`condense_question_prompt`), Zep's intent-router post, and vLLM Semantic Router's `include_history` flag:
+   - **Prefer a condensed standalone query** (one cheap LLM call) over a raw rolling summary when the follow-up is short or anaphoric ("yes", "size 9", "the second one"). Pure last-message routing fails this case.
+   - **Cap any summary tightly** (~200–400 tokens). Practitioner reports note that excess prior context dilutes the embedding and hurts route precision.
+   - **For guardrail / jailbreak intents specifically**, prefer full multi-turn context — multi-turn attacks are the recall-sensitive case where dropping history is dangerous.
+   - **Hybrid is fine**: last 1–3 turns verbatim + summary of older history covers most cases without an extra LLM hop.
+
 3. **RouteLLM router training.** Built-in routers trained on specific pairs. Plan for custom training as Phase 14+.
+
+   **Research finding (2026-04):** All shipped RouteLLM routers (`mf_gpt4_augmented`, `bert_gpt4_augmented`, `causal_llm_gpt4_augmented`) were trained on the pair **`gpt-4-1106-preview` (strong) / `mixtral-8x7b-instruct-v0.1` (weak)** using ~55k Chatbot Arena battles (`lmsys/lmsys-arena-human-preference-55k`) augmented with `routellm/gpt4_judge_battles`. The README explicitly claims these routers generalize to other model pairs without retraining, which justifies deferring custom training. Custom training is **ad-hoc**: no CLI, no top-level `train.py`. The only in-repo path is the `__main__` block in `routellm/routers/matrix_factorization/train_matrix_factorization.py` (defaults: `dim=128`, `batch_size=64`, `num_epochs=100`, `lr=3e-4`), which expects a JSON of pairwise battles plus a `.npy` of pre-computed prompt embeddings keyed by `idx`. `causal_llm` training lives in an external Anyscale notebook. **The library has been dormant since Aug 2024** (latest PyPI is `0.2.0` from 2024-07-08; HEAD commit is 2024-08-09 with no breaking changes). This reinforces the Phase 14+ deferral.
 
 4. **Concurrent circuit breaker state.** Per-worker is acceptable for most deployments. The hybrid store covers the multi-worker case; deeper coordination (e.g., distributed half-open probes) may emerge from production data.
 
@@ -317,9 +327,31 @@ Only after the pair routing core is validated and its limits are understood from
 
 6. **Token counting latency.** REMOTE strategy is gated on "expected wall-clock ≤ encoder pass" — but the router currently estimates this from a static config value. A future enhancement could measure actual `count_tokens` latency over a rolling window and downgrade dynamically.
 
+   **Research finding (2026-04):** Anthropic's `POST /v1/messages/count_tokens` endpoint is free and has its own rate limit pool independent of Messages (Tier 1 = 100 RPM, Tier 4 = 8,000 RPM), but **latency scales linearly or worse with payload size**: measured ~103 ms server-time at ~10 messages vs. ~1,514 ms at ~73 messages (~14.7×) per `anthropics/claude-code#12952`. This confirms the static-config gate is unsafe for long conversations and that the rolling-window downgrade is the right future enhancement. No alternative local Claude 3+ tokenizer has appeared.
+
 7. **Approximate scale factor for Claude.** The default `approximate_scale_factor_claude = 1.15` is empirical and based on a small sample. Calibration utilities should let consumers re-fit it against their own corpora and update the value in YAML. Tracked in [ADR-004](#adr-004-claude-tokenization-uses-local_approximate-not-local_exact).
 
+   **Research finding (2026-04):** Anthropic publishes **no official ratio** between Claude's tokenizer and `cl100k_base`. The most concrete community number is Propel's 2025 token-counting guide, which reports `cl100k_base` has "up to ~12%" error as a Claude approximation (no per-corpus breakdown given). The direction of the `× 1.15` correction is consistent with that bound, but it is **not empirically anchored** to a published benchmark — treat it as a defensible educated guess. Practical guidance for the calibration utility:
+   - Sample real production prompts and call `messages.count_tokens` once per sample to fit the factor offline.
+   - Code typically drifts more than English prose between BPEs; consider a slightly higher factor (closer to 1.18–1.20) for code-heavy workloads.
+   - The legacy local Claude 1/2 tokenizer was removed from `anthropic-sdk-python` in `0.39.0` (Dec 18, 2024). Community packages (`Xenova/claude-tokenizer`, etc.) remain Claude 1/2-era reverse engineering and must not be shipped.
+
 8. **White-box integration with `routellm` and `semantic-router`.** Resolved as [ADR-001](#adr-001-white-box-integration-with-upstream-routing-libraries). Phase A.1 / A.2 requires sharing a single embedding across the cache lookup, the intent classifier, and (potentially) the difficulty scorer. The Phase 1 spike must verify that the upstream libraries expose the necessary low-level entry points; if they do not, the implementation must vendor the relevant code paths or contribute upstream patches before Phase 2 can begin.
+
+   **Research finding (2026-04):** *Half-resolved.* The Phase 1 spike for `semantic-router` is unnecessary — the vector-in API exists (see Q1). The spike for `routellm` is **negative**:
+   - **No public vector-in API.** `Controller.__init__`, `Controller.route(prompt: str, ...)` (`routellm/controller.py:132`), `Controller.completion`/`acompletion` (which extracts `messages[-1]["content"]` at `controller.py:110`), and every router subclass accept text only. There is no `vector=`, `query_embedding=`, or equivalent on any public surface.
+   - **The `mf` router (the recommended default) re-embeds inside `MFModel.forward()`** at `routellm/routers/matrix_factorization/model.py:112-117`, calling `OPENAI_CLIENT.embeddings.create(input=[prompt], model="text-embedding-3-small")`. The embedding call is fused with the `text_proj` projection in the same function — there is no lower-level vector-in path to call.
+   - **Encoder is hard-coded.** `OPENAI_CLIENT = OpenAI()` is a module-level global in `routellm/routers/similarity_weighted/utils.py:11`; the model is hard-coded to `text-embedding-3-small` (1536-dim) in both `MFModel.__init__` and `SWRankingRouter.__init__`. There is no constructor argument or setter to swap it. `bert` and `causal_llm` use HuggingFace token IDs and never expose a sentence embedding to share.
+   - **Dimensionality lock.** Even if we monkey-patched `forward()` to accept a precomputed vector, the published `mf_gpt4_augmented` checkpoint's `text_proj` layer expects a 1536-dim OpenAI embedding. Sharing a vector requires the project-wide encoder to also be `text-embedding-3-small`, OR retraining `text_proj` against the project encoder — which collides with the "custom training is ad-hoc" finding in Q3.
+   - **Library is dormant** (last commit 2024-08-09; PyPI `0.2.0` since 2024-07-08), reducing the value of an upstream contribution.
+
+   **Implications for ADR-001:** the cache ↔ intent leg meets the single-pass invariant cleanly. The difficulty-scoring leg does not, and the realistic options are:
+   1. **Accept double-encoding** for the difficulty scorer when the project encoder is *not* OpenAI `text-embedding-3-small`. Cost is one extra OpenAI API call per routing decision (network-bound). The latency budget in [§3.1](pipeline.md#31-latency-budget-why-parallelization-matters) must record this as a known regression on non-OpenAI deployments.
+   2. **Adopt OpenAI `text-embedding-3-small` as the project-wide encoder** (or as a parallel encoder used only for difficulty scoring) so the existing `mf_gpt4_augmented` checkpoint can consume our vector via a small monkey-patch (~6 lines in `MFModel.forward()`). Still not a supported API and creates an upstream pin risk.
+   3. **Bypass the `mf` router** and use `bert` or `causal_llm` (no shared embedding, but also no extra OpenAI call — the cost moves to a local HuggingFace forward pass). Requires re-validating the strong/weak quality claim.
+   4. **Vendor `MFModel` into `llm_router.difficulty.vendored`** with a vector-in `forward()`. Small surface area (~one file), but locks the project to a stale upstream that hasn't moved in 18+ months.
+
+   The decision matrix above replaces the original "Phase 1 spike to verify" framing — verification is done.
 
 ---
 
@@ -405,7 +437,7 @@ ADRs capture decisions that have hard implementation consequences and need to be
 
 ### ADR-001: White-Box Integration with Upstream Routing Libraries
 
-**Status:** Accepted; Phase 1 spike required.
+**Status:** Accepted; Phase 1 spike **partially complete** (2026-04). `semantic-router` verified — public vector-in API exists. `routellm` verified — no vector-in API, encoder hard-coded; one of the four fallback options below must be chosen before Phase 2 implementation begins.
 
 **Context:**
 
@@ -428,6 +460,11 @@ The "Single Encoder Pass" is a **System Requirement**, not an aspiration. The im
 1. A working prototype that calls both libraries with a pre-computed embedding, no re-encoding.
 2. Measurement of the actual latency savings (target: -50ms per request vs. naive triple-encoding).
 3. A go/no-go decision based on the prototype.
+
+**Spike outcome (2026-04):**
+
+- `semantic-router` ≥ 0.1.5 ships a public `BaseRouter.__call__(text=None, vector=None, ...)` and `acall(...)` that bypass the encoder when `vector` is supplied. Lowest-level entry point: `index.query(vector=...)`. Encoder is also injectable. **No vendoring or upstream patch required.** See [Open Question 1](#14-open-questions) for source citations.
+- `routellm` exposes **no** vector-in path. The recommended `mf` router re-embeds inside `MFModel.forward()` via a hard-coded OpenAI `text-embedding-3-small` call (`routellm/routers/matrix_factorization/model.py:112-117`). Encoder is hard-coded at module scope (`routellm/routers/similarity_weighted/utils.py:11`). Library is dormant since 2024-08. The fallback options below now apply specifically to the difficulty-scoring leg.
 
 **Fallback path (if the spike fails):**
 
